@@ -292,12 +292,96 @@ def test_bm25_scores_boosts_exact_term():
 def test_strip_image_request_words():
     from app import rag
 
-    assert rag.is_image_request("show me heart image") is True
-    assert rag.strip_image_request_words("show me heart image") == "heart"
-    assert rag.strip_image_request_words("diagram of compression") == "compression"
-    assert rag.strip_image_request_words("picture of vocal cords") == "vocal cords"
-    assert rag.strip_image_request_words("give me a diagram of the human heart") == "human heart"
+    assert rag.is_image_request("Show me heart image.") is True
+    assert rag.strip_image_request_words("Show me heart image.") == "heart"
+    assert rag.strip_image_request_words("Diagram of compression.") == "compression"
+    assert rag.strip_image_request_words("Picture of vocal cords.") == "vocal cords"
+    assert rag.strip_image_request_words("Show the human heart diagram.") == "human heart"
+    assert rag.strip_image_request_words("Explain the diagram of sound waves.") == "sound waves"
     assert rag.is_image_request("What is frequency?") is False
+
+
+def test_corrupt_pdf_bytes_rejected_with_422():
+    r = client.post(
+        "/upload",
+        files={"file": ("corrupt.pdf", b"%PDF-1.4\nnot valid pdf body", "application/pdf")},
+    )
+    assert r.status_code == 422
+
+
+def test_caption_detection_fig_and_figure_and_multi_figure_match(monkeypatch):
+    monkeypatch.setattr(C, "MIN_SIM", 0.05)
+    monkeypatch.setattr(C, "IMG_MIN_SIM", 0.05)
+    doc = pymupdf.open()
+
+    # Page 1: Fig. 5.10 Heart
+    p1 = doc.new_page(width=595, height=842)
+    s1 = p1.new_shape()
+    s1.draw_rect(pymupdf.Rect(120, 100, 380, 260))
+    s1.finish(color=(0.8, 0.1, 0.1), fill=(1.0, 0.9, 0.9), width=2)
+    s1.commit()
+    p1.insert_textbox(pymupdf.Rect(100, 270, 440, 300), "Fig. 5.10 Human heart chambers", fontsize=11)
+    p1.insert_textbox(
+        pymupdf.Rect(60, 320, 520, 480),
+        "5.4.1 Transportation in Human Beings\n"
+        "The human heart is a muscular organ with chambers that pump oxygen-rich blood "
+        "through arteries to the whole body and send deoxygenated blood to the lungs.",
+        fontsize=11,
+    )
+
+    # Page 2: Figure 5.14 Nephron
+    p2 = doc.new_page(width=595, height=842)
+    s2 = p2.new_shape()
+    s2.draw_rect(pymupdf.Rect(120, 100, 380, 260))
+    s2.finish(color=(0.1, 0.4, 0.8), fill=(0.9, 0.95, 1.0), width=2)
+    s2.commit()
+    p2.insert_textbox(pymupdf.Rect(100, 270, 440, 300), "Figure 5.14 Structure of a nephron", fontsize=11)
+    p2.insert_textbox(
+        pymupdf.Rect(60, 320, 520, 480),
+        "5.5 Excretion in Human Beings\n"
+        "Each kidney contains many filtration units called nephrons. A nephron filters "
+        "urea and excess water from blood to form urine in the kidney tubules.",
+        fontsize=11,
+    )
+    pdf_bytes = doc.tobytes()
+    doc.close()
+
+    up = client.post("/upload", files={"file": ("life.pdf", pdf_bytes, "application/pdf")})
+    assert up.status_code == 200
+    topic_id = up.json()["topicId"]
+    assert up.json()["images"] == 2
+
+    # Image vectors must persist on disk across cache clears
+    assert os.path.exists(os.path.join(store.tdir(topic_id), "image_vectors.npy"))
+    store.clear_cache()
+    loaded = store.load_images(topic_id)
+    assert loaded is not None and len(loaded[0]) == 2 and loaded[1].shape[0] == 2
+
+    r_heart = client.post("/chat", json={"topicId": topic_id, "question": "Show the human heart diagram."})
+    assert r_heart.status_code == 200
+    assert r_heart.json()["image"]["id"] == "fig_5_10"
+
+    r_nephron = client.post("/chat", json={"topicId": topic_id, "question": "picture of nephron filtration"})
+    assert r_nephron.status_code == 200
+    assert r_nephron.json()["image"]["id"] == "fig_5_14"
+
+
+def test_missing_static_image_returns_none_not_broken_link():
+    items = images.load_images()
+    # Force high score via identical vectors, but point to a non-existent dir
+    fake_vecs = np.ones((len(items), llm.DIM), dtype="float32")
+    fake_vecs /= np.linalg.norm(fake_vecs, axis=1, keepdims=True)
+    with tempfile.TemporaryDirectory() as empty_dir:
+        res = images.pick_image(
+            "school bell",
+            "bell vibrates",
+            items,
+            fake_vecs,
+            grounded=True,
+            images_dir=empty_dir,
+            min_sim=0.0,
+        )
+        assert res is None
 
 
 def test_auto_extract_figures_and_serve_topic_image(monkeypatch):

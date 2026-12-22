@@ -61,6 +61,13 @@
       font-size: 0.85rem;
       margin-top: 0.25rem;
     }
+    .no-img {
+      display: block;
+      color: #6b7280;
+      font-size: 0.82rem;
+      font-style: italic;
+      margin-top: 0.45rem;
+    }
     .meta {
       display: flex;
       flex-wrap: wrap;
@@ -227,8 +234,20 @@ async function send() {
     const imgLabel = j.image ? (j.image.caption || j.image.title) : '';
     const imgHtml = imgUrl
       ? `<img src="${esc(imgUrl)}" alt="${esc(imgLabel)}"><span class="caption">${esc(imgLabel)}${imgScore}</span>`
-      : '';
+      : (j.debug && j.debug.grounded !== false
+          ? '<span class="no-img">No matching diagram available for this answer.</span>'
+          : '');
     w.innerHTML = esc(j.answer) + imgHtml + formatMeta(j);
+    const imgEl = w.querySelector('img');
+    if (imgEl) {
+      imgEl.addEventListener('error', () => {
+        const cap = w.querySelector('.caption');
+        imgEl.remove();
+        if (cap) {
+          cap.textContent = 'Diagram unavailable.';
+        }
+      });
+    }
 
     history.push({ role: 'user', content: q });
     history.push({ role: 'assistant', content: String(j.answer || '').slice(0, 600) });

@@ -55,7 +55,7 @@ _IMAGE_REQUEST_RE = re.compile(
     re.I,
 )
 _IMAGE_STRIP_RE = re.compile(
-    r"\b(please|can you|could you|show|me|display|give|send|see|view|"
+    r"\b(please|can you|could you|show|me|explain|display|give|send|see|view|"
     r"the|a|an|of|image|images|diagram|diagrams|picture|pictures|"
     r"pic|pics|photo|photos|illustration|drawing|sketch)\b",
     re.I,
@@ -200,6 +200,7 @@ def answer(
             "hits": [],
             "rewritten_query": None,
             "guard": "language",
+            "image_request": False,
         }
 
     if is_prompt_injection(query):
@@ -211,6 +212,7 @@ def answer(
             "hits": [],
             "rewritten_query": None,
             "guard": "injection",
+            "image_request": False,
         }
 
     effective_query = maybe_rewrite_query(query, history)

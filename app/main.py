@@ -2,6 +2,7 @@
 
 import os
 import re
+import shutil
 import tempfile
 import uuid
 from typing import Literal
@@ -72,6 +73,7 @@ async def upload(file: UploadFile = File(...)):
         pages = extract.extract_pages(path)
         figs = extract.extract_figures(path, store.images_dir(topic_id), topic_id)
     except ValueError as e:
+        shutil.rmtree(store.tdir(topic_id), ignore_errors=True)
         raise HTTPException(422, str(e)) from e
     finally:
         if os.path.exists(path):
@@ -79,6 +81,7 @@ async def upload(file: UploadFile = File(...)):
 
     chunks = chunker.chunk_pages(pages)
     if not chunks:
+        shutil.rmtree(store.tdir(topic_id), ignore_errors=True)
         raise HTTPException(422, "No usable text found")
 
     try:
@@ -94,6 +97,7 @@ async def upload(file: UploadFile = File(...)):
                 f_batches.append(llm.embed([images.image_text(it) for it in figs[i : i + 16]]))
             fig_vecs = np.vstack(f_batches)
     except llm.LLMUnavailableError as e:
+        shutil.rmtree(store.tdir(topic_id), ignore_errors=True)
         raise HTTPException(503, str(e)) from e
 
     store.save(topic_id, chunks, np.vstack(vecs))
