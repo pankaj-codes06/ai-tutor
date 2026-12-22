@@ -1,6 +1,7 @@
-"""FastAPI backend exposing POST /upload, POST /chat, and GET /images/{topic_id}."""
+"""FastAPI backend exposing POST /upload, POST /chat, GET /images/{topic_id}, and /topic-images."""
 
 import os
+import re
 import tempfile
 import uuid
 from typing import Literal
@@ -23,7 +24,8 @@ app = FastAPI(title="AI Tutor", description="RAG-based AI Tutor with automatic i
 app.mount("/static", StaticFiles(directory="static"), name="static")
 
 IMAGES = images.load_images()
-IMG_VECS = None  # built lazily on first use so the server starts even if Ollama is slow
+IMG_VECS = None  # built lazily on first use for the fallback Sound chapter metadata
+_SAFE_IMG_NAME = re.compile(r"^[A-Za-z0-9_.-]+\.png$")
 
 
 @app.get("/")
@@ -60,12 +62,15 @@ async def upload(file: UploadFile = File(...)):
     if not data.startswith(b"%PDF"):
         raise HTTPException(400, "File is not a real PDF")
 
+    topic_id = uuid.uuid4().hex[:12]
+
     with tempfile.NamedTemporaryFile(suffix=".pdf", delete=False) as t:
         t.write(data)
         path = t.name
 
     try:
         pages = extract.extract_pages(path)
+        figs = extract.extract_figures(path, store.images_dir(topic_id), topic_id)
     except ValueError as e:
         raise HTTPException(422, str(e)) from e
     finally:
@@ -81,12 +86,26 @@ async def upload(file: UploadFile = File(...)):
         for i in range(0, len(chunks), 16):  # batch to stay inside model limits
             batch = [llm.format_doc(c["text"]) for c in chunks[i : i + 16]]
             vecs.append(llm.embed(batch))
+
+        fig_vecs = None
+        if figs:
+            f_batches = []
+            for i in range(0, len(figs), 16):
+                f_batches.append(llm.embed([images.image_text(it) for it in figs[i : i + 16]]))
+            fig_vecs = np.vstack(f_batches)
     except llm.LLMUnavailableError as e:
         raise HTTPException(503, str(e)) from e
 
-    topic_id = uuid.uuid4().hex[:12]
     store.save(topic_id, chunks, np.vstack(vecs))
-    return {"topicId": topic_id, "pages": len(pages), "chunks": len(chunks)}
+    if figs and fig_vecs is not None:
+        store.save_images(topic_id, figs, fig_vecs)
+
+    return {
+        "topicId": topic_id,
+        "pages": len(pages),
+        "chunks": len(chunks),
+        "images": len(figs),
+    }
 
 
 class HistoryTurn(BaseModel):
@@ -127,12 +146,32 @@ def chat(body: ChatIn):
         res = rag.answer(q, chunks, vecs, history=hist)
         img = None
         if res["grounded"]:
-            if IMG_VECS is None:
-                IMG_VECS = images.build_image_index(IMAGES)
             img_query = res["rewritten_query"] or q
-            img = images.pick_image(
-                img_query, res["answer"], IMAGES, IMG_VECS, grounded=res["grounded"]
-            )
+            min_sim = max(0.0, C.IMG_MIN_SIM - 0.12) if res.get("image_request") else C.IMG_MIN_SIM
+            topic_imgs = store.load_images(body.topicId)
+            if topic_imgs is not None:
+                t_items, t_vecs = topic_imgs
+                img = images.pick_image(
+                    img_query,
+                    res["answer"],
+                    t_items,
+                    t_vecs,
+                    grounded=True,
+                    images_dir=store.images_dir(body.topicId),
+                    min_sim=min_sim,
+                )
+            else:
+                if IMG_VECS is None:
+                    IMG_VECS = images.build_image_index(IMAGES)
+                img = images.pick_image(
+                    img_query,
+                    res["answer"],
+                    IMAGES,
+                    IMG_VECS,
+                    grounded=True,
+                    images_dir=C.IMAGES_DIR,
+                    min_sim=min_sim,
+                )
     except llm.LLMUnavailableError as e:
         raise HTTPException(503, str(e)) from e
 
@@ -160,6 +199,19 @@ def list_images(topic_id: str):
     if t is None:
         raise HTTPException(404, "Unknown topicId")
 
+    topic_imgs = store.load_images(topic_id)
+    if topic_imgs is not None:
+        items, _ = topic_imgs
+        d = store.images_dir(topic_id)
+        return [
+            {
+                **it,
+                "url": it.get("url") or f"/topic-images/{topic_id}/{it['filename']}",
+                "available": os.path.exists(os.path.join(d, it["filename"])),
+            }
+            for it in items
+        ]
+
     return [
         {
             **it,
@@ -168,3 +220,19 @@ def list_images(topic_id: str):
         }
         for it in IMAGES
     ]
+
+
+@app.get("/topic-images/{topic_id}/{filename}")
+def get_topic_image(topic_id: str, filename: str):
+    try:
+        d = store.images_dir(topic_id)
+    except ValueError as e:
+        raise HTTPException(400, "Invalid topicId") from e
+
+    if not _SAFE_IMG_NAME.match(filename) or ".." in filename:
+        raise HTTPException(400, "Invalid image filename")
+
+    path = os.path.join(d, filename)
+    if not os.path.isfile(path):
+        raise HTTPException(404, "Image not found")
+    return FileResponse(path, media_type="image/png")

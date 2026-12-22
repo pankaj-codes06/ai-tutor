@@ -288,3 +288,75 @@ def test_bm25_scores_boosts_exact_term():
     assert int(np.argmax(scores)) == 1
     assert scores[1] == pytest.approx(1.0)
 
+
+def test_strip_image_request_words():
+    from app import rag
+
+    assert rag.is_image_request("show me heart image") is True
+    assert rag.strip_image_request_words("show me heart image") == "heart"
+    assert rag.strip_image_request_words("give me a diagram of the human heart") == "human heart"
+    assert rag.is_image_request("What is frequency?") is False
+
+
+def test_auto_extract_figures_and_serve_topic_image(monkeypatch):
+    # In FAKE_MODELS=1 mode, single-word hash vectors have low cosine similarity
+    monkeypatch.setattr(C, "MIN_SIM", 0.05)
+    monkeypatch.setattr(C, "IMG_MIN_SIM", 0.05)
+    doc = pymupdf.open()
+    page = doc.new_page(width=595, height=842)
+    # Draw a simple vector box representing a diagram of the human heart
+    shape = page.new_shape()
+    shape.draw_rect(pymupdf.Rect(140, 120, 380, 300))
+    shape.finish(color=(0.8, 0.1, 0.1), fill=(1.0, 0.9, 0.9), width=2)
+    shape.draw_circle(pymupdf.Point(260, 210), 50)
+    shape.finish(color=(0.6, 0.0, 0.0), width=1.5)
+    shape.commit()
+    page.insert_textbox(
+        pymupdf.Rect(120, 310, 420, 345),
+        "Figure 5.10 Schematic sectional view of the human heart",
+        fontsize=11,
+    )
+    page.insert_textbox(
+        pymupdf.Rect(60, 370, 520, 540),
+        "5.4.1 Transportation in Human Beings\n"
+        "The heart is a muscular organ that is as big as our fist. "
+        "It has different chambers to prevent oxygen-rich blood from mixing with "
+        "blood containing carbon dioxide. The right ventricle pumps blood to the lungs "
+        "for oxygenation, while the left ventricle pumps oxygen-rich blood to the body.",
+        fontsize=11,
+    )
+    pdf_bytes = doc.tobytes()
+    doc.close()
+
+    up = client.post("/upload", files={"file": ("jesc105.pdf", pdf_bytes, "application/pdf")})
+    assert up.status_code == 200
+    info = up.json()
+    assert info["images"] == 1
+    topic_id = info["topicId"]
+
+    listed = client.get(f"/images/{topic_id}")
+    assert listed.status_code == 200
+    imgs = listed.json()
+    assert len(imgs) == 1
+    assert imgs[0]["id"] == "fig_5_10"
+    assert imgs[0]["available"] is True
+    assert imgs[0]["url"] == f"/topic-images/{topic_id}/fig_5_10.png"
+
+    png = client.get(imgs[0]["url"])
+    assert png.status_code == 200
+    assert png.headers["content-type"] == "image/png"
+    assert png.content.startswith(b"\x89PNG")
+
+    assert client.get(f"/topic-images/{topic_id}/bad.txt").status_code == 400
+    assert client.get(f"/topic-images/bad-id!/fig_5_10.png").status_code == 400
+
+    chat_res = client.post("/chat", json={"topicId": topic_id, "question": "show me heart image"})
+    assert chat_res.status_code == 200
+    body = chat_res.json()
+    assert body["debug"]["grounded"] is True
+    assert body["debug"]["rewritten_query"] == "heart"
+    assert body["image"] is not None
+    assert body["image"]["id"] == "fig_5_10"
+    assert body["image"]["url"] == f"/topic-images/{topic_id}/fig_5_10.png"
+
+

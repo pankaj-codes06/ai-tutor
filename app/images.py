@@ -17,13 +17,10 @@ def load_images(path: str = C.IMAGES_JSON, strict: bool = False) -> list[dict]:
     with open(path, "r", encoding="utf-8") as f:
         items = json.load(f)
 
-    available = []
     missing = []
     for it in items:
         img_path = os.path.join(C.IMAGES_DIR, it["filename"])
-        if os.path.exists(img_path):
-            available.append(it)
-        else:
+        if not os.path.exists(img_path):
             missing.append(it["filename"])
 
     if strict and missing:
@@ -55,15 +52,18 @@ def pick_image(
     items: list[dict],
     img_vecs: np.ndarray,
     grounded: bool = True,
+    images_dir: str = C.IMAGES_DIR,
+    min_sim: float | None = None,
 ) -> dict | None:
     """Return ONE best image dict or None.
 
     Score = 0.6 * sim(query) + 0.4 * sim(answer[:500]) + 0.03 * keyword_hits.
-    Returns None when the answer is a refusal or the best score is below IMG_MIN_SIM.
+    Returns None when the answer is a refusal or the best score is below min_sim.
     """
     if not grounded or not items or len(img_vecs) == 0:
         return None
 
+    threshold = C.IMG_MIN_SIM if min_sim is None else min_sim
     qv = llm.embed([llm.format_query(query), llm.format_query(answer_text[:500])])
     scores = 0.6 * (img_vecs @ qv[0]) + 0.4 * (img_vecs @ qv[1])
 
@@ -73,15 +73,15 @@ def pick_image(
         scores[j] += 0.03 * sum(k.lower() in ql for k in it["keywords"])
 
     best_idx = int(np.argmax(scores))
-    if scores[best_idx] < C.IMG_MIN_SIM:
+    if scores[best_idx] < threshold:
         return None
 
     chosen = items[best_idx]
-    if not os.path.exists(os.path.join(C.IMAGES_DIR, chosen["filename"])):
+    if not os.path.exists(os.path.join(images_dir, chosen["filename"])):
         return None
 
     return {
         **chosen,
-        "url": f"/static/images/{chosen['filename']}",
+        "url": chosen.get("url") or f"/static/images/{chosen['filename']}",
         "score": round(float(scores[best_idx]), 3),
     }

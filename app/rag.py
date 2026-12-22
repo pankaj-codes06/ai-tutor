@@ -49,6 +49,32 @@ _INJECTION_PATTERNS = re.compile(
 _NON_ENGLISH_SCRIPT = re.compile(r"[\u0900-\u097F\u0C80-\u0CFF]")
 
 
+_IMAGE_REQUEST_RE = re.compile(
+    r"\b(show|display|give|send|see|view|image|images|diagram|diagrams|"
+    r"picture|pictures|pic|pics|photo|photos|illustration|drawing|sketch)\b",
+    re.I,
+)
+_IMAGE_STRIP_RE = re.compile(
+    r"\b(please|can you|could you|show|me|display|give|send|see|view|"
+    r"the|a|an|of|image|images|diagram|diagrams|picture|pictures|"
+    r"pic|pics|photo|photos|illustration|drawing|sketch)\b",
+    re.I,
+)
+
+
+def is_image_request(query: str) -> bool:
+    """Return True when the user explicitly asks for an image/diagram/picture."""
+    return bool(_IMAGE_REQUEST_RE.search(query))
+
+
+def strip_image_request_words(query: str) -> str:
+    """Strip boilerplate like 'show me ... image' so retrieval focuses on the topic."""
+    if not is_image_request(query):
+        return query
+    cleaned = re.sub(r"\s+", " ", _IMAGE_STRIP_RE.sub(" ", query)).strip(" ?!.,")
+    return cleaned if len(cleaned) >= 2 else query
+
+
 def is_prompt_injection(query: str) -> bool:
     """Detect common instruction-override or system-prompt extraction attempts."""
     return bool(_INJECTION_PATTERNS.search(query))
@@ -189,8 +215,12 @@ def answer(
 
     effective_query = maybe_rewrite_query(query, history)
     rewritten = effective_query if effective_query != query else None
+    img_req = is_image_request(effective_query)
+    retrieval_query = strip_image_request_words(effective_query) if img_req else effective_query
+    if retrieval_query != effective_query:
+        rewritten = retrieval_query
 
-    hits = retrieve(effective_query, chunks, vectors, alpha=alpha)
+    hits = retrieve(retrieval_query, chunks, vectors, alpha=alpha)
     if not hits:
         return {
             "answer": REFUSAL_TEXT,
@@ -200,6 +230,7 @@ def answer(
             "hits": [],
             "rewritten_query": rewritten,
             "guard": "empty_index",
+            "image_request": img_req,
         }
 
     # Gate using the best semantic vector similarity among retrieved hits
@@ -213,6 +244,7 @@ def answer(
             "hits": [(i, vec_s) for i, vec_s, _ in hits],
             "rewritten_query": rewritten,
             "guard": "low_similarity",
+            "image_request": img_req,
         }
 
     ctx = "\n\n".join(
@@ -231,6 +263,7 @@ def answer(
         "hits": [(i, vec_s) for i, vec_s, _ in hits],
         "rewritten_query": rewritten,
         "guard": "model_refusal" if is_model_refusal else None,
+        "image_request": img_req,
         "sources": [
             {
                 "chunk": chunks[i]["id"],

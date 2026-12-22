@@ -130,7 +130,9 @@ const esc = s => String(s).replace(/[&<>"']/g, c => ({
 }[c]));
 
 function safeImageUrl(url) {
-  return typeof url === 'string' && url.startsWith('/static/images/') ? url : '';
+  return typeof url === 'string' && (url.startsWith('/static/images/') || url.startsWith('/topic-images/'))
+    ? url
+    : '';
 }
 
 function formatError(detail, status) {
@@ -184,7 +186,10 @@ $('up').onclick = async () => {
     topic = j.topicId;
     history = [];
     log.innerHTML = '';
-    $('st').textContent = `Ready: ${j.pages} pages, ${j.chunks} chunks`;
+    const figNote = typeof j.images === 'number' && j.images > 0
+      ? `, ${j.images} diagrams`
+      : '';
+    $('st').textContent = `Ready: ${j.pages} pages, ${j.chunks} chunks${figNote}`;
     $('q').placeholder = 'Ask a question about this chapter...';
     $('q').disabled = $('go').disabled = false;
     $('q').focus();

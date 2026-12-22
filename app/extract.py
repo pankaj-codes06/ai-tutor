@@ -1,10 +1,16 @@
-"""PDF -> clean text pages (handles 2-column layout, overprinted bold text, headers/footers)."""
+"""PDF -> clean text pages + automatic figure/diagram extraction with captions."""
 
+import os
 import re
 
 import pymupdf  # pip install pymupdf
 
 NOISE = re.compile(r"^(Reprint \d{4}-\d{2}|SCIENCE|SOUND|OUND|\d{1,3})$", re.I)
+FIG_CAPTION_RE = re.compile(r"^(?:Figure|Fig\.?)\s*(\d+\.\d+)(?!\s*[\),;])\s*[:\-–]?\s*(.*)$", re.I)
+STOP_WORDS = {
+    "the", "and", "for", "with", "from", "that", "this", "are", "into",
+    "show", "view", "using", "between", "under", "during", "over", "its",
+}
 
 
 def _dedupe_lines(text: str) -> str:
@@ -52,3 +58,163 @@ def extract_pages(pdf_path: str) -> list[dict]:
         raise ValueError("No extractable text (scanned PDF?). OCR is not supported.")
 
     return pages
+
+
+def _keywords_from_caption(fig_num: str, title: str) -> list[str]:
+    words = re.findall(r"[a-z]{3,}", title.lower())
+    seen = set()
+    kws = [f"figure {fig_num}", f"fig {fig_num}", fig_num]
+    for w in words:
+        if w in STOP_WORDS or w in seen:
+            continue
+        seen.add(w)
+        kws.append(w)
+        if len(kws) >= 12:
+            break
+    return kws
+
+
+def _clean_caption_text(raw: str) -> tuple[str, str] | None:
+    """Parse 'Figure 5.10 Schematic sectional view...' -> ('5.10', 'Schematic sectional view...')."""
+    lines = []
+    for ln in (l.strip() for l in raw.splitlines()):
+        if not ln:
+            continue
+        if lines and ln == lines[-1]:
+            continue
+        lines.append(ln)
+    if not lines:
+        return None
+    joined = re.sub(r"\s+", " ", " ".join(lines)).strip()
+    m = FIG_CAPTION_RE.match(joined)
+    if not m:
+        return None
+    fig_num = m.group(1)
+    title = m.group(2).strip(" .:-–")
+    # Remove duplicated prefix if overprinted inline (e.g. 'Figure 5.3 Figure 5.3 (a) ...')
+    dup = re.match(rf"^(?:Figure|Fig\.?)\s*{re.escape(fig_num)}\s*[:\-–]?\s*(.*)$", title, re.I)
+    if dup:
+        title = dup.group(1).strip(" .:-–")
+    return fig_num, (title or f"Diagram {fig_num}")[:180]
+
+
+def _find_figure_crop(page: pymupdf.Page, cap_rect: pymupdf.Rect) -> pymupdf.Rect | None:
+    """Find the visual region (images + drawings) directly above a figure caption."""
+    page_rect = page.rect
+    search_top = max(page_rect.y0 + 18, cap_rect.y0 - 380)
+    search_bottom = cap_rect.y0 + 4
+
+    # Horizontal window centered loosely on caption (handles both full-width and column figures)
+    is_narrow = cap_rect.width < page_rect.width * 0.55
+    if is_narrow:
+        x_pad = 45
+        x_min = max(page_rect.x0, cap_rect.x0 - x_pad)
+        x_max = min(page_rect.x1, cap_rect.x1 + x_pad)
+    else:
+        x_min = page_rect.x0 + 18
+        x_max = page_rect.x1 - 18
+
+    search_box = pymupdf.Rect(x_min, search_top, x_max, search_bottom)
+    candidates: list[pymupdf.Rect] = []
+
+    for info in page.get_image_info():
+        r = pymupdf.Rect(info["bbox"])
+        if r.width < 35 or r.height < 35:
+            continue
+        if r.width > page_rect.width * 0.95 and r.height > page_rect.height * 0.85:
+            continue  # skip full-page background
+        if r.intersects(search_box) and r.y1 <= cap_rect.y1 + 5:
+            candidates.append(r)
+
+    for d in page.get_drawings():
+        r = d.get("rect")
+        if r is None:
+            continue
+        r = pymupdf.Rect(r)
+        if r.is_empty or (r.width < 8 and r.height < 8):
+            continue
+        if r.width > page_rect.width * 0.92 and r.height > page_rect.height * 0.80:
+            continue  # skip page border
+        if r.intersects(search_box) and r.y1 <= cap_rect.y0 + 6:
+            candidates.append(r)
+
+    if candidates:
+        # Keep only elements near the bottom of the candidate cluster (closest to this caption)
+        # so we don't accidentally swallow a different figure higher on the page.
+        candidates.sort(key=lambda r: r.y1, reverse=True)
+        union = pymupdf.Rect(candidates[0])
+        for r in candidates[1:]:
+            gap = union.y0 - r.y1
+            if gap <= 55 or r.intersects(union):
+                union |= r
+        # Add generous padding for text labels/arrows surrounding the artwork
+        crop = pymupdf.Rect(union.x0 - 24, union.y0 - 20, union.x1 + 24, cap_rect.y1 + 6)
+    else:
+        # Fallback: capture a modest box right above the caption when artwork isn't boxed
+        crop = pymupdf.Rect(x_min, max(page_rect.y0 + 25, cap_rect.y0 - 180), x_max, cap_rect.y1 + 6)
+
+    crop &= page_rect
+    if crop.width < 80 or crop.height < 60:
+        return None
+    return crop
+
+
+def extract_figures(pdf_path: str, out_dir: str, topic_id: str, dpi: int = 150) -> list[dict]:
+    """Extract labeled figures ('Figure X.Y ...') as PNGs and return image metadata dicts."""
+    try:
+        doc = pymupdf.open(pdf_path)
+    except Exception:
+        return []
+
+    os.makedirs(out_dir, exist_ok=True)
+    figures: dict[str, dict] = {}
+
+    with doc:
+        for page_num, page in enumerate(doc, start=1):
+            blocks = [b for b in page.get_text("blocks") if b[6] == 0]
+            # Sort top-to-bottom so captions are processed in natural order
+            blocks.sort(key=lambda b: (round(b[1]), b[0]))
+
+            for b in blocks:
+                parsed = _clean_caption_text(b[4])
+                if not parsed:
+                    continue
+                fig_num, title = parsed
+                # Skip tiny inline cross-references like "see Fig. 5.10" that lack a real caption start
+                if len(title) < 4:
+                    continue
+                if fig_num in figures:
+                    continue
+
+                cap_rect = pymupdf.Rect(b[:4])
+                crop = _find_figure_crop(page, cap_rect)
+                if crop is None:
+                    continue
+
+                slug = fig_num.replace(".", "_")
+                filename = f"fig_{slug}.png"
+                out_path = os.path.join(out_dir, filename)
+                try:
+                    pix = page.get_pixmap(clip=crop, dpi=dpi, alpha=False)
+                    if pix.width < 120 or pix.height < 90:
+                        continue
+                    pix.save(out_path)
+                except Exception:
+                    continue
+
+                figures[fig_num] = {
+                    "id": f"fig_{slug}",
+                    "filename": filename,
+                    "title": f"Figure {fig_num}: {title}",
+                    "keywords": _keywords_from_caption(fig_num, title),
+                    "description": f"Diagram from page {page_num}: {title}",
+                    "page": page_num,
+                    "url": f"/topic-images/{topic_id}/{filename}",
+                }
+
+    # Sort naturally by chapter.figure number (e.g. 5.2 before 5.10)
+    def _fig_key(fig_id: str) -> tuple[int, ...]:
+        parts = re.findall(r"\d+", fig_id)
+        return tuple(int(p) for p in parts) if parts else (0,)
+
+    return sorted(figures.values(), key=lambda it: _fig_key(it["id"]))
