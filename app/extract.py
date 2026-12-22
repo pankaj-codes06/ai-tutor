@@ -6,6 +6,12 @@ import re
 import pymupdf  # pip install pymupdf
 
 NOISE = re.compile(r"^(Reprint \d{4}-\d{2}|SCIENCE|SOUND|OUND|\d{1,3})$", re.I)
+# Guard against inline prose references starting a line like "Fig. 5.10 shows..." or "Fig. 5.10)."
+_INLINE_VERB_RE = re.compile(
+    r"^(?:shows?|illustrates?|depicts?|represents?|explains?|demonstrates?|"
+    r"is|are|was|were|has|have|can|will|may|also)\b",
+    re.I,
+)
 FIG_CAPTION_RE = re.compile(r"^(?:Figure|Fig\.?)\s*(\d+\.\d+)(?!\s*[\),;])\s*[:\-–]?\s*(.*)$", re.I)
 STOP_WORDS = {
     "the", "and", "for", "with", "from", "that", "this", "are", "into",
@@ -95,7 +101,45 @@ def _clean_caption_text(raw: str) -> tuple[str, str] | None:
     dup = re.match(rf"^(?:Figure|Fig\.?)\s*{re.escape(fig_num)}\s*[:\-–]?\s*(.*)$", title, re.I)
     if dup:
         title = dup.group(1).strip(" .:-–")
-    return fig_num, (title or f"Diagram {fig_num}")[:180]
+    # Ignore prose sentences like "Fig. 5.10 shows the chambers of the heart."
+    if _INLINE_VERB_RE.match(title):
+        return None
+    cleaned_title = (title or f"Diagram {fig_num}")[:180]
+    caption = f"Figure {fig_num}: {cleaned_title}"
+    return fig_num, cleaned_title, caption
+
+
+def _nearby_chapter_text(blocks: list, cap_idx: int, cap_rect: pymupdf.Rect, max_chars: int = 280) -> str:
+    """Collect a concise snippet of non-caption body text nearest to the figure on the same page."""
+    ranked: list[tuple[float, str]] = []
+    for idx, b in enumerate(blocks):
+        if idx == cap_idx:
+            continue
+        r = pymupdf.Rect(b[:4])
+        txt = re.sub(r"\s+", " ", _dedupe_lines(b[4])).strip()
+        if len(txt) < 25:
+            continue
+        if FIG_CAPTION_RE.match(txt):
+            continue
+        # Prefer text blocks vertically close to the caption (above or below)
+        if r.y0 >= cap_rect.y1 - 4:
+            dist = r.y0 - cap_rect.y1
+        elif r.y1 <= cap_rect.y0 + 4:
+            dist = cap_rect.y0 - r.y1
+        else:
+            dist = 0.0
+        ranked.append((dist, txt))
+    ranked.sort(key=lambda item: item[0])
+    parts: list[str] = []
+    total = 0
+    for _, txt in ranked[:2]:
+        remaining = max_chars - total
+        if remaining <= 20:
+            break
+        snippet = txt[:remaining].rsplit(" ", 1)[0] if len(txt) > remaining else txt
+        parts.append(snippet)
+        total += len(snippet) + 1
+    return " ".join(parts).strip()
 
 
 def _find_figure_crop(page: pymupdf.Page, cap_rect: pymupdf.Rect) -> pymupdf.Rect | None:
@@ -159,8 +203,12 @@ def _find_figure_crop(page: pymupdf.Page, cap_rect: pymupdf.Rect) -> pymupdf.Rec
     return crop
 
 
-def extract_figures(pdf_path: str, out_dir: str, topic_id: str, dpi: int = 150) -> list[dict]:
-    """Extract labeled figures ('Figure X.Y ...') as PNGs and return image metadata dicts."""
+def extract_figures(pdf_path: str, out_dir: str, topic_id: str, dpi: int = 180) -> list[dict]:
+    """Extract labeled figures ('Figure X.Y ...') as PNGs and return image metadata dicts.
+
+    Uses 180 DPI (within 150-200 DPI target) and captures caption, title, page, keywords,
+    description, nearby_text, and a safe /topic-images/{topic_id}/{filename} URL.
+    """
     try:
         doc = pymupdf.open(pdf_path)
     except Exception:
@@ -175,12 +223,12 @@ def extract_figures(pdf_path: str, out_dir: str, topic_id: str, dpi: int = 150) 
             # Sort top-to-bottom so captions are processed in natural order
             blocks.sort(key=lambda b: (round(b[1]), b[0]))
 
-            for b in blocks:
+            for cap_idx, b in enumerate(blocks):
                 parsed = _clean_caption_text(b[4])
                 if not parsed:
                     continue
-                fig_num, title = parsed
-                # Skip tiny inline cross-references like "see Fig. 5.10" that lack a real caption start
+                fig_num, title, caption = parsed
+                # Skip tiny fragments that lack a real descriptive title
                 if len(title) < 4:
                     continue
                 if fig_num in figures:
@@ -202,13 +250,20 @@ def extract_figures(pdf_path: str, out_dir: str, topic_id: str, dpi: int = 150) 
                 except Exception:
                     continue
 
+                nearby = _nearby_chapter_text(blocks, cap_idx, cap_rect)
+                desc = f"{title} (page {page_num})."
+                if nearby:
+                    desc = f"{desc} {nearby}"
+
                 figures[fig_num] = {
                     "id": f"fig_{slug}",
                     "filename": filename,
-                    "title": f"Figure {fig_num}: {title}",
-                    "keywords": _keywords_from_caption(fig_num, title),
-                    "description": f"Diagram from page {page_num}: {title}",
+                    "title": title,
+                    "caption": caption,
                     "page": page_num,
+                    "keywords": _keywords_from_caption(fig_num, title),
+                    "description": desc,
+                    "nearby_text": nearby,
                     "url": f"/topic-images/{topic_id}/{filename}",
                 }
 

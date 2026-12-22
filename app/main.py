@@ -147,7 +147,6 @@ def chat(body: ChatIn):
         img = None
         if res["grounded"]:
             img_query = res["rewritten_query"] or q
-            min_sim = max(0.0, C.IMG_MIN_SIM - 0.12) if res.get("image_request") else C.IMG_MIN_SIM
             topic_imgs = store.load_images(body.topicId)
             if topic_imgs is not None:
                 t_items, t_vecs = topic_imgs
@@ -158,7 +157,7 @@ def chat(body: ChatIn):
                     t_vecs,
                     grounded=True,
                     images_dir=store.images_dir(body.topicId),
-                    min_sim=min_sim,
+                    min_sim=C.IMG_MIN_SIM,
                 )
             else:
                 if IMG_VECS is None:
@@ -170,7 +169,7 @@ def chat(body: ChatIn):
                     IMG_VECS,
                     grounded=True,
                     images_dir=C.IMAGES_DIR,
-                    min_sim=min_sim,
+                    min_sim=C.IMG_MIN_SIM,
                 )
     except llm.LLMUnavailableError as e:
         raise HTTPException(503, str(e)) from e
@@ -232,7 +231,10 @@ def get_topic_image(topic_id: str, filename: str):
     if not _SAFE_IMG_NAME.match(filename) or ".." in filename:
         raise HTTPException(400, "Invalid image filename")
 
-    path = os.path.join(d, filename)
+    base = os.path.realpath(d)
+    path = os.path.realpath(os.path.join(d, filename))
+    if os.path.commonpath([base, path]) != base:
+        raise HTTPException(400, "Invalid image path")
     if not os.path.isfile(path):
         raise HTTPException(404, "Image not found")
     return FileResponse(path, media_type="image/png")

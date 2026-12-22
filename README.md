@@ -69,14 +69,17 @@ FAKE_MODELS=1 uvicorn app.main:app --reload
 flowchart LR
     subgraph Ingest["Ingest (POST /upload)"]
         A["PDF upload"] --> B["Validate ext, size, %PDF magic bytes"]
-        B --> C["extract.py: 2-column order + dedupe + noise filter"]
+        B --> C["extract.py: 2-column text + dedupe + noise filter"]
+        B --> C2["extract.py: detect Figure/Fig. X.Y captions -> crop 180 DPI PNGs"]
         C --> D["chunker.py: ~140w sentence chunks, 30w overlap"]
         D --> E["llm.py: batch embed (16/call), L2-normalise"]
+        C2 --> E2i["embed caption + title + desc + nearby text"]
         E --> F["store.py: data/<topicId>/chunks.json + vectors.npy"]
+        E2i --> F2["store.py: data/<topicId>/images/ + images.json + image_vectors.npy"]
     end
     subgraph Query["Query (POST /chat)"]
         Q["Question + optional history"] --> G0["Guards: non-English script / prompt injection"]
-        G0 --> RW["Follow-up query rewrite (only if history + cues)"]
+        G0 --> RW["Follow-up rewrite + image-request filler stripping"]
         RW --> E2["Embed query"]
         E2 --> R["Hybrid score: alpha*cosine + (1-alpha)*BM25 (K=4)"]
         R --> G{"best_vec >= MIN_SIM?"}
@@ -103,19 +106,30 @@ Uploading the same PDF twice creates a new `topicId` each time so concurrent use
 
 ---
 
-## 3. Image Retrieval Logic
+## 3. Automatic PDF Figure Extraction & Image Retrieval Logic
 
-Diagram metadata lives in `data/images.json` (6 entries describing what each PNG actually shows—for instance, `CompressionAndRefraction.png` is described as *compression and rarefaction* from a tuning fork, matching its visual content rather than the typo in its filename).
+### Automatic Figure Extraction Flow (`app/extract.py`)
+On every `POST /upload`, PyMuPDF scans each page for labeled figure captions matching `Figure X.Y ...` or `Fig. X.Y ...` while ignoring inline cross-references (such as `"see Fig. 5.10"`, `"Fig. 5.10)."`, or prose lines like `"Fig. 5.10 shows..."`):
+1. Collects nearby raster image and vector-drawing bounding boxes above the caption (filtering tiny marks and full-page borders) and adds label padding.
+2. Renders the cropped region at **180 DPI** directly from the PDF so both vector artwork and overlaid labels remain readable.
+3. Saves each PNG under `data/<topicId>/images/fig_<num>.png` (never crashes if a PDF has 0 figures).
+4. Builds per-figure metadata (`id`, `filename`, `title`, `caption`, `page`, `keywords`, `description`, `nearby_text`, `url`).
+5. Stores embeddings in `data/<topicId>/image_vectors.npy`.
 
-1. **Index text**: For each image we embed:
-   `{title}. {keywords joined by ", "}. {description}` (with the model's document prefix).
-2. **Scoring formula** (`app/images.py`):
+### Assignment Fallback
+If no figures are extractable from an uploaded PDF, `/chat` and `/images/{topicId}` fall back to the 6 Sound chapter metadata entries in `data/images.json` and `static/images/*.png`. Missing PNGs are reported honestly (`available: false` in `GET /images/{topicId}`, `images_missing` in `GET /health`) and `pick_image()` returns `None` rather than a broken link.
+
+### Image Retrieval & Scoring Formula (`app/images.py`)
+1. **Index text**: For each diagram we embed:
+   `caption + title + keywords + description + nearby chapter text` (with the model's document prefix, deduplicating repeated segments).
+2. **Visual query cleanup** (`app/rag.py`): Explicit visual queries such as *"show me heart image"*, *"diagram of compression"*, or *"picture of vocal cords"* have filler words stripped before retrieval so embeddings focus on the topic term.
+3. **Scoring formula**:
    $$\text{score}_j = 0.6 \cdot \text{sim}(\text{query}, \text{img}_j) + 0.4 \cdot \text{sim}(\text{answer}_{[:500]}, \text{img}_j) + 0.03 \cdot \text{keyword\_hits}_j$$
-3. **Return-none rule**:
-   - Returns `None` immediately when the answer is a refusal (`grounded == False`).
+4. **Return-none rule**:
+   - Returns `None` immediately when the answer is a refusal (`grounded == False`), including out-of-scope and prompt-injection queries.
    - Returns `None` when the best image scores below `IMG_MIN_SIM` (a wrong diagram is worse than no diagram).
-   - Returns `None` if the image file is missing on disk (avoids broken `<img>` links).
-   - Otherwise returns **exactly one** matching image with its `/static/images/...` URL and score.
+   - Returns `None` if the image file is missing on disk.
+   - Otherwise returns **exactly one** matching image with its safe URL (`/topic-images/{topicId}/{filename}` or `/static/images/{filename}`) and score.
 
 ---
 
@@ -161,10 +175,16 @@ Return ONLY the rewritten question with no explanation or extra punctuation.
 
 | Endpoint | Input | Success (`200`) | Error Codes |
 | --- | --- | --- | --- |
-| `POST /upload` | Multipart form `file` (PDF) | `{"topicId", "pages", "chunks"}` | `400` non-PDF / bad magic bytes, `413` oversized, `422` scanned/empty PDF, `503` Ollama unavailable |
+| `POST /upload` | Multipart form `file` (PDF) | `{"topicId", "pages", "chunks", "images"}` | `400` non-PDF / bad magic bytes, `413` oversized, `422` scanned/empty PDF, `503` Ollama unavailable |
 | `POST /chat` | `{"topicId", "question", "history"?: [...]}` | `{"answer", "image": obj\|null, "sources": [...], "debug": {"top_score", "grounded", "guard", "rewritten_query", "image_score"}}` | `400` invalid `topicId`, `404` unknown `topicId`, `422` empty/blank/>500-char question, `503` Ollama unavailable |
-| `GET /images/{topic_id}` | Path param `topic_id` | List of image metadata with `url` and `available` flag | `400` invalid `topicId`, `404` unknown `topicId` |
-| `GET /health` | None | Model config, `hybrid_alpha`, and missing image report | — |
+| `GET /images/{topic_id}` | Path param `topic_id` | Extracted PDF figures (or fallback Sound metadata) with `url` and `available` flag | `400` invalid `topicId`, `404` unknown `topicId` |
+| `GET /topic-images/{topic_id}/{filename}` | Path params `topic_id`, `filename` | Extracted PNG image (`image/png`) | `400` invalid `topicId`, non-`.png`, or path traversal; `404` missing file |
+| `GET /health` | None | Model config, `hybrid_alpha`, and missing static image report | — |
+
+### Safe Image Serving (`GET /topic-images/{topic_id}/{filename}`)
+- Validates `topic_id.isalnum()` to block directory escapes.
+- Enforces `^[A-Za-z0-9_.-]+\.png$` and rejects `..` so only plain PNG basenames are accepted.
+- Verifies `os.path.commonpath([realpath(base), realpath(path)]) == realpath(base)` before serving via `FileResponse`.
 
 ### Example `curl` Commands
 ```bash
@@ -193,7 +213,7 @@ curl http://127.0.0.1:8000/images/<TOPIC_ID>
 ```bash
 pytest -v
 ```
-Current suite: **17 passing tests** covering upload validation (`400`, `413`, `422`), persistence across cache clears, distinct topic IDs, path-traversal blocking, Ollama-offline `503`, two-column extraction + dedupe, section-aware chunking, prompt-injection blocking, Hindi/Kannada script guard, follow-up query rewriting, BM25 exact-term boosting, and no-image-on-refusal.
+Current suite: **20 passing tests** covering upload validation (`400`, `413`, `422`), persistence across cache clears, distinct topic IDs, path-traversal blocking, Ollama-offline `503`, two-column extraction + dedupe, section-aware chunking, automatic PDF figure extraction (with inline-reference filtering and `caption`/`nearby_text` metadata), safe `/topic-images/` serving, explicit image-request filler stripping, static Sound fallback when no figures exist, prompt-injection blocking, Hindi/Kannada script guard, follow-up query rewriting, BM25 exact-term boosting, and no-image-on-refusal.
 
 ### Preliminary Local Ollama Benchmark (Synthetic 5-page Sound PDF)
 Before copying the official 14-page `Sound.pdf` and 6 PNG diagrams, we verified the full pipeline live on Apple M4 with `EMBED_MODEL=mxbai-embed-large` and `CHAT_MODEL=llama3.2:3b`:
@@ -232,7 +252,9 @@ Record your official `Sound.pdf` results here:
 - **No OCR**: Scanned or image-only PDFs are rejected with HTTP `422`.
 - **Regex guards are a first layer**: The prompt-injection filter catches common overrides, not every creative phrasing; the defensive system prompt acts as a second layer.
 - **English-only**: Non-Latin script questions (Hindi/Kannada) receive a polite English-only reply.
-- **Fixed diagram set**: `data/images.json` maps to the 6 Sound chapter diagrams.
+- **Automatic crop heuristics**: Bounding-box cropping above `Figure X.Y` captions works cleanly for standard textbook layouts, but multi-column wrap-around diagrams, side-by-side figures sharing one horizontal band, or captions placed *above* a diagram can result in overly tight, tall, or slightly clipped crops.
+- **Caption format dependency**: Unlabeled diagrams (no `Figure X.Y` / `Fig. X.Y` caption) are not extracted automatically.
+- **Fixed fallback diagram set**: `data/images.json` maps to the 6 Sound chapter diagrams when a PDF yields no extracted figures.
 - **Threshold depends on embedding model**: `mxbai-embed-large` produces higher cosine scores than `nomic-embed-text`, so always re-run `scripts.calibrate` after switching models.
 
 ### Potential Extensions

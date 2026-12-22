@@ -186,10 +186,9 @@ $('up').onclick = async () => {
     topic = j.topicId;
     history = [];
     log.innerHTML = '';
-    const figNote = typeof j.images === 'number' && j.images > 0
-      ? `, ${j.images} diagrams`
-      : '';
-    $('st').textContent = `Ready: ${j.pages} pages, ${j.chunks} chunks${figNote}`;
+    const figCount = typeof j.images === 'number' ? j.images : 0;
+    const figLabel = figCount === 1 ? '1 diagram' : `${figCount} diagrams`;
+    $('st').textContent = `Ready: ${j.pages} pages, ${j.chunks} chunks, ${figLabel}`;
     $('q').placeholder = 'Ask a question about this chapter...';
     $('q').disabled = $('go').disabled = false;
     $('q').focus();
@@ -225,8 +224,9 @@ async function send() {
     const imgScore = j.image && typeof j.image.score === 'number'
       ? ` (score ${esc(j.image.score.toFixed(2))})`
       : '';
+    const imgLabel = j.image ? (j.image.caption || j.image.title) : '';
     const imgHtml = imgUrl
-      ? `<img src="${esc(imgUrl)}" alt="${esc(j.image.title)}"><span class="caption">${esc(j.image.title)}${imgScore}</span>`
+      ? `<img src="${esc(imgUrl)}" alt="${esc(imgLabel)}"><span class="caption">${esc(imgLabel)}${imgScore}</span>`
       : '';
     w.innerHTML = esc(j.answer) + imgHtml + formatMeta(j);
 

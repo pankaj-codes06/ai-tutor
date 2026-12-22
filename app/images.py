@@ -35,8 +35,21 @@ def load_images(path: str = C.IMAGES_JSON, strict: bool = False) -> list[dict]:
 
 
 def image_text(it: dict) -> str:
-    """Text embedded for each diagram: title + keywords + description."""
-    return llm.format_doc(f"{it['title']}. {', '.join(it['keywords'])}. {it['description']}")
+    """Text embedded for each diagram: caption + title + keywords + description + nearby text."""
+    parts = [
+        it.get("caption", ""),
+        it.get("title", ""),
+        ", ".join(it.get("keywords", [])),
+        it.get("description", ""),
+        it.get("nearby_text", ""),
+    ]
+    # Preserve order while avoiding exact duplicate segments when description already includes nearby text
+    seen = []
+    for p in parts:
+        p = str(p).strip()
+        if p and p not in seen:
+            seen.append(p)
+    return llm.format_doc(". ".join(seen))
 
 
 def build_image_index(items: list[dict]) -> np.ndarray:
