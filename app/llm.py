@@ -66,6 +66,20 @@ def embed(texts: list[str]) -> np.ndarray:
             )
             r.raise_for_status()
             m = np.array(r.json()["embeddings"], dtype="float32")
+        except httpx.ConnectError as e:
+            raise LLMUnavailableError(
+                f"Ollama is not running at {C.OLLAMA_URL}. "
+                "Start the Ollama app or run 'ollama serve' in a terminal, then try again."
+            ) from e
+        except httpx.HTTPStatusError as e:
+            if e.response.status_code == 404:
+                raise LLMUnavailableError(
+                    f"Model '{C.EMBED_MODEL}' not found in Ollama. "
+                    f"Run 'ollama pull {C.EMBED_MODEL}' or set EMBED_MODEL to an installed model."
+                ) from e
+            raise LLMUnavailableError(
+                f"Embedding model '{C.EMBED_MODEL}' error at {C.OLLAMA_URL}: {e}"
+            ) from e
         except httpx.HTTPError as e:
             raise LLMUnavailableError(
                 f"Embedding model '{C.EMBED_MODEL}' unavailable at {C.OLLAMA_URL}: {e}"
@@ -101,6 +115,20 @@ def chat(system: str, user: str) -> str:
         )
         r.raise_for_status()
         return r.json()["message"]["content"].strip()
+    except httpx.ConnectError as e:
+        raise LLMUnavailableError(
+            f"Ollama is not running at {C.OLLAMA_URL}. "
+            "Start the Ollama app or run 'ollama serve' in a terminal, then try again."
+        ) from e
+    except httpx.HTTPStatusError as e:
+        if e.response.status_code == 404:
+            raise LLMUnavailableError(
+                f"Model '{C.CHAT_MODEL}' not found in Ollama. "
+                f"Run 'ollama pull {C.CHAT_MODEL}' or set CHAT_MODEL to an installed model."
+            ) from e
+        raise LLMUnavailableError(
+            f"Chat model '{C.CHAT_MODEL}' error at {C.OLLAMA_URL}: {e}"
+        ) from e
     except httpx.HTTPError as e:
         raise LLMUnavailableError(
             f"Chat model '{C.CHAT_MODEL}' unavailable at {C.OLLAMA_URL}: {e}"

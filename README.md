@@ -49,12 +49,12 @@ FAKE_MODELS=1 uvicorn app.main:app --reload
 | Variable | Default | Purpose |
 | --- | --- | --- |
 | `OLLAMA_URL` | `http://localhost:11434` | Local Ollama server URL |
-| `EMBED_MODEL` | `nomic-embed-text` | Embedding model name |
+| `EMBED_MODEL` | `mxbai-embed-large` | Embedding model name (set `nomic-embed-text` if pulled) |
 | `CHAT_MODEL` | `llama3.2:3b` | Chat model name |
 | `FAKE_MODELS` | `0` | Set to `1` for deterministic offline dry-run |
 | `TOP_K` | `4` | Number of top chunks retrieved per query |
-| `MIN_SIM` | `0.45` | Refusal gate threshold (below this skips the LLM) |
-| `IMG_MIN_SIM` | `0.50` | Image confidence threshold (below this shows no image) |
+| `MIN_SIM` | `0.56` | Refusal gate threshold (below this skips the LLM) |
+| `IMG_MIN_SIM` | `0.65` | Image confidence threshold (below this shows no image) |
 | `HYBRID_ALPHA` | `0.75` | Retrieval blend (`1.0` = vector only, `<1` blends BM25) |
 | `MAX_PDF_MB` | `20` | Maximum allowed PDF upload size |
 | `MAX_HISTORY_TURNS` | `2` | Prior conversation turns used for follow-up rewriting |
