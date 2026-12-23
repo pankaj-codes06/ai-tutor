@@ -3,7 +3,7 @@
 A local, free-to-run AI Tutor built with **Python, FastAPI, PyMuPDF, NumPy, and Ollama**. Upload any chapter PDF, ask questions in a clean web UI, and get grounded answers drawn only from the chapter alongside at most one relevant diagram.
 
 ## Demo Video
-[▶ Watch AI Tutor Demo](https://drive.google.com/file/d/10eyIZqpAzWvF_9X5MxqPumELTttAYmGz/view?usp=sharing)
+[▶ Watch AI Tutor Demo](https://drive.google.com/file/d/16fiqUog_-D_Bff9gykG0SMXPbW673Acq/view?usp=sharing)
 
 ## 1. Project Overview and Objectives
 AI Tutor turns any textbook chapter PDF into an interactive, open-book tutor running 100% locally on your machine with no paid API keys.
