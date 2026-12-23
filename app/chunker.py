@@ -5,7 +5,7 @@ import re
 from . import config as C
 
 SENT = re.compile(r"(?<=[.!?])\s+(?=[A-Z0-9(])")
-HEAD = re.compile(r"^(\d{1,2}\.\d(?:\.\d)?)\s+([A-Za-z].{2,80})$")
+HEAD = re.compile(r"^(\d{1,2}\.\d(?:\.\d)?)\s+([A-Za-z][^?]{2,80})$")
 
 
 def _words(s: str) -> int:

@@ -1,6 +1,26 @@
+# Virtual environment
 .venv/
-data/*/
+
+# Secrets & local environment overrides
 .env
+.env.*
+
+# Runtime generated per-topic data (keeps data/images.json tracked)
+data/*/
+
+# Python & test caches
 __pycache__/
 *.pyc
+*.pyo
+*.pyd
 .pytest_cache/
+.coverage
+htmlcov/
+*.egg-info/
+
+# OS & temporary files
+.DS_Store
+*.log
+*.tmp
+*.bak
+*.swp

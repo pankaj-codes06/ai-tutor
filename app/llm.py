@@ -1,6 +1,7 @@
 """Thin wrappers over Ollama. FAKE_MODELS=1 gives a deterministic offline stand-in for tests."""
 
 import hashlib
+import os
 import re
 
 import httpx
@@ -31,13 +32,7 @@ def _model_prefixes() -> tuple[str, str]:
         return C.EMBED_DOC_PREFIX, C.EMBED_QUERY_PREFIX
     if "mxbai" in name:
         return "", "Represent this sentence for searching relevant passages: "
-    return os_prefix("EMBED_DOC_PREFIX", ""), os_prefix("EMBED_QUERY_PREFIX", "")
-
-
-def os_prefix(env_key: str, default: str) -> str:
-    import os
-
-    return os.getenv(env_key, default)
+    return os.getenv("EMBED_DOC_PREFIX", ""), os.getenv("EMBED_QUERY_PREFIX", "")
 
 
 def format_doc(text: str) -> str:
@@ -106,7 +101,7 @@ def chat(system: str, user: str) -> str:
             json={
                 "model": C.CHAT_MODEL,
                 "stream": False,
-                "options": {"temperature": 0.2, "num_ctx": 4096},
+                "options": {"temperature": 0.1, "num_ctx": 4096},
                 "messages": [
                     {"role": "system", "content": system},
                     {"role": "user", "content": user},
